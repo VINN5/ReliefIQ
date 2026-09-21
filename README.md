@@ -2,7 +2,9 @@
 
 **An AI-powered knowledge and governance assistant for NGO staff — grounded answers, gap detection, and policy conflict detection, all traceable back to your organisation's own documents.**
 
-ReliefIQ lets NGO staff ask natural-language questions and get answers cited directly from internal policy documents — with role-based access, an audit trail, and two governance-focused features (compliance gap detection and policy conflict detection) that go beyond simple document Q&A.
+ReliefIQ lets NGO staff ask natural-language questions and get answers cited directly from internal policy documents — with role-based access, an audit trail, and governance-focused features (compliance gap detection, policy conflict detection, and structured spreadsheet analysis) that go beyond simple document Q&A.
+
+**Live demo:** _add your Vercel URL here once deployment is fully confirmed_
 
 ---
 
@@ -15,6 +17,7 @@ Most "chat with your documents" tools stop at retrieval-augmented Q&A. ReliefIQ 
 - Access is role-aware — a field worker and a program manager can ask the same question and legitimately get different results
 - Every meaningful action is recorded in an audit trail an admin can actually review
 - If an answer is low-confidence, ungrounded, or touches a sensitive category, the system says so and points to a human — it doesn't guess
+- Where a computation can be done deterministically (spreadsheet diffs, gap/conflict counts), it's computed in code and only *narrated* by the LLM — never left for the model to calculate itself
 
 ## Key Features
 
@@ -41,6 +44,10 @@ Most "chat with your documents" tools stop at retrieval-augmented Q&A. ReliefIQ 
 - **Versioning** — replacing a document creates a new version linked to the old one; the old version is excluded from retrieval but preserved for audit history
 - Upload validation, background processing pipeline (extraction → chunking → embedding), and live status tracking
 
+### Structured Data (Spreadsheets)
+- **Excel (.xlsx) and CSV ingestion** — each sheet is parsed into a real structured table (not flattened prose) and made queryable through Chat alongside your PDF/DOCX documents
+- **Deterministic version-to-version comparison** — reuses the existing document versioning system: replace a spreadsheet with a new version, then get an exact, code-computed diff (rows added, rows removed, columns added/removed) per sheet. No LLM narrates the numbers — the diff itself is guaranteed accurate
+
 ### Governance Intelligence
 - **Gap detection** — upload or paste a donor's policy requirements; ReliefIQ compares each requirement against your existing internal policies and flags what's covered, partially covered, or missing entirely
 - **Conflict detection** — for any document, finds topically related content elsewhere in your knowledge base and flags genuine contradictions (e.g. one policy permitting something another prohibits), with a confidence score and explanation
@@ -55,18 +62,20 @@ Most "chat with your documents" tools stop at retrieval-augmented Q&A. ReliefIQ 
 
 ```mermaid
 flowchart TD
-    U[User] --> FE[React + TypeScript Frontend]
-    FE --> API[FastAPI Backend]
+    U[User] --> FE[React + TypeScript Frontend — Vercel]
+    FE --> API[FastAPI Backend — Render]
     API --> AUTH[Auth + RBAC]
     API --> RET[Retrieval Service]
     API --> GEN[Generation Service]
-    RET --> PG[(Postgres + pgvector)]
+    RET --> PG[(Supabase Postgres + pgvector)]
     GEN --> LLM{Provider Fallback Chain}
     LLM --> GEMINI[Gemini]
     LLM --> GROQ[Groq]
     LLM --> ANTHROPIC[Anthropic]
     API --> WORKER[Ingestion Worker]
-    WORKER --> EXTRACT[Extraction] --> CHUNK[Chunking + Injection Filter] --> EMBED[Embedding] --> PG
+    WORKER --> STORE[Supabase Storage]
+    WORKER --> EXTRACT[Extraction / Spreadsheet Parsing]
+    EXTRACT --> CHUNK[Chunking + Injection Filter] --> EMBED[Embedding] --> PG
     API --> AUDIT[(Audit Log)]
 ```
 
@@ -75,11 +84,14 @@ flowchart TD
 | Layer | Technology |
 |---|---|
 | Backend | FastAPI, SQLAlchemy, Alembic, Pydantic v2 |
-| Database | PostgreSQL with `pgvector` |
+| Database | PostgreSQL with `pgvector` (hosted on Supabase) |
+| File Storage | Supabase Storage |
+| Spreadsheet Parsing | `openpyxl` (xlsx), Python `csv` (csv) |
 | Embeddings | sentence-transformers (`all-MiniLM-L6-v2`, 384-dim) |
 | LLM Providers | Google Gemini, Groq, Anthropic Claude (OpenAI optional) |
 | Frontend | React, TypeScript, Vite, Tailwind CSS |
 | Auth | JWT-based, bcrypt password hashing, rate-limited endpoints |
+| Hosting | Vercel (frontend), Render (backend), Supabase (database + file storage) |
 
 ## Project Structure
 
@@ -88,21 +100,23 @@ ReliefIQ/
 ├── backend/
 │   ├── app/
 │   │   ├── api/v1/          # Route handlers (auth, documents, query, conversations,
-│   │   │                       gap_detection, conflict_detection, admin_audit_log)
+│   │   │                       gap_detection, conflict_detection, spreadsheets,
+│   │   │                       admin_audit_log)
 │   │   ├── models/          # SQLAlchemy models
 │   │   ├── schemas/         # Pydantic request/response schemas
 │   │   ├── services/        # Business logic (retrieval, generation, chunking,
-│   │   │                       embedding, audit, content safety, ingestion)
+│   │   │                       embedding, audit, content safety, ingestion,
+│   │   │                       storage, spreadsheet parsing/comparison)
 │   │   ├── workers/         # Background ingestion pipeline
 │   │   ├── config.py
 │   │   ├── database.py
 │   │   └── main.py
-│   ├── alembic/              # Database migrations
-│   └── storage/documents/    # Uploaded files (gitignored)
+│   └── alembic/              # Database migrations
 └── frontend/
     └── src/
         ├── components/       # ChatPanel, ConversationSidebar, DocumentsPanel,
-        │                       GapDetectionPanel, ConflictDetectionPanel, AuditLogPanel
+        │                       GapDetectionPanel, ConflictDetectionPanel,
+        │                       SpreadsheetAnalysisPanel, AuditLogPanel
         ├── pages/             # Dashboard, SignIn, SignUp
         └── lib/               # API client, theme tokens
 ```
@@ -112,7 +126,7 @@ ReliefIQ/
 ### Prerequisites
 - Python 3.12+
 - Node.js 18+
-- PostgreSQL with the `pgvector` extension enabled
+- A Supabase project (Postgres with `pgvector` enabled, plus a private Storage bucket named `documents`)
 - API keys for at least one LLM provider (Gemini, Groq, or Anthropic)
 
 ### Backend
@@ -146,38 +160,50 @@ The app will be available at `http://localhost:5173`, talking to the API at `htt
 
 | Variable | Description |
 |---|---|
-| `DATABASE_URL` | PostgreSQL connection string |
+| `DATABASE_URL` | Supabase PostgreSQL connection string (use the Session Pooler URI if your network doesn't resolve the direct-connection hostname) |
 | `JWT_SECRET_KEY` | Secret used to sign auth tokens — generate a real random value, never use a placeholder |
+| `SUPABASE_URL` | Your Supabase project URL |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service_role key — server-side only, never expose to the frontend |
+| `SUPABASE_STORAGE_BUCKET` | Storage bucket name for uploaded documents (default: `documents`) |
 | `GENERATION_PROVIDER` | Primary LLM provider (`gemini`, `groq`, or `anthropic`) |
 | `FALLBACK_PROVIDERS` | Comma-separated fallback order, e.g. `groq,anthropic` |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `ANTHROPIC_API_KEY` | Provider API keys — only the ones you intend to use need to be set |
 | `MAX_UPLOAD_SIZE_MB` | Max document upload size (default: 25) |
-| `STORAGE_DIR` | Local path for uploaded document storage |
 
 ## Roles & Permissions
 
 | Capability | Field Staff | Manager | Admin |
 |---|:---:|:---:|:---:|
 | Ask questions / view chat history | ✅ | ✅ | ✅ |
-| View/upload/version documents | ❌ | ✅ | ✅ |
+| View/upload/version documents & spreadsheets | ❌ | ✅ | ✅ |
 | Restrict documents to manager/admin | ❌ | ✅ | ✅ |
+| Compare spreadsheet versions | ❌ | ✅ | ✅ |
 | Run gap detection | ❌ | ✅ | ✅ |
 | Run conflict detection | ❌ | ✅ | ✅ |
 | View the audit log | ❌ | ❌ | ✅ |
 
+## Deployment
+
+Currently deployed as:
+- **Frontend** — Vercel
+- **Backend** — Render (Web Service)
+- **Database + File Storage** — Supabase (Postgres with `pgvector`, plus Storage for uploaded documents)
+
+A note on the free-tier hosting choices here, for anyone reading this as a reference: Render's free Postgres expires permanently after 30 days, and its free web services have an ephemeral filesystem that's wiped on every idle spin-down — both of which shaped the decision to move the database and file storage to Supabase rather than relying on Render for either.
+
 ## Known Limitations
 
-Being upfront about what's intentionally out of scope for the current version:
+Being upfront about what's intentionally out of scope or still in progress:
 
 - **Single point of failure in practice** — while three providers are supported, only one may be genuinely available at a given time depending on account status/region; this is an external dependency issue, not a code limitation
 - **No automated test suite** yet
-- **Local filesystem storage** for uploaded documents — not suitable for most PaaS deployments without a persistent volume or object storage swap
 - **PII masking** and an **analytics dashboard** are planned but not yet implemented
 - Requirement/chunk splitting in gap and conflict detection is heuristic-based, not a true document-structure parser
+- Spreadsheet row comparison is whole-row-based (added/removed), not per-cell — a single changed value in a row shows as that row being removed and a new version added, rather than a highlighted single-cell change
 
 ## Roadmap
 
-- [ ] Policy version comparison (diff two versions of a document)
+- [ ] Policy version comparison for prose documents (diff two versions of a PDF/DOCX policy — spreadsheet version comparison is already implemented)
 - [ ] Duplicate document detection
 - [ ] Compliance scoring by department/program
 - [ ] Policy expiry and review reminders
@@ -185,7 +211,7 @@ Being upfront about what's intentionally out of scope for the current version:
 - [ ] Org-wide compliance dashboard
 - [ ] PII masking on ingestion
 - [ ] Usage analytics dashboard
+- [ ] Document author + richer citation metadata (version, upload date, author shown per citation)
+- [ ] Automated test suite
 
 ## License
-
-
