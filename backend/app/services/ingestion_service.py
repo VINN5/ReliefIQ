@@ -1,15 +1,24 @@
 """
 Ingestion service — handles everything about getting an uploaded file
-safely onto disk. Text extraction and chunking are separate services,
-added in later steps of the ingestion pipeline.
+safely into storage. Text extraction and chunking are separate
+services, added in later steps of the ingestion pipeline.
+
+save_file() uploads to Supabase Storage rather than writing to local
+disk — see storage_service.py's module docstring for why. The
+returned "path" is a Supabase Storage object key (e.g.
+"<document_id>.pdf"), not a local filesystem path; Document.file_path
+stores this same string, its meaning just changed from "where on this
+machine's disk" to "where in the storage bucket."
 """
 
+import io
 import uuid
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
 
 from app.config import settings
+from app.services import storage_service
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".csv"}
 
@@ -31,41 +40,28 @@ def validate_file(file: UploadFile) -> str:
 
 def save_file(file: UploadFile, document_id: uuid.UUID, suffix: str) -> str:
     """
-    Streams the uploaded file to disk in chunks (so large PDFs don't get
-    fully buffered in memory), enforcing the max size limit as it goes.
-    Returns the path the file was saved to.
+    Reads the uploaded file in chunks (so large files don't get fully
+    buffered from the network connection at once — though the
+    accumulated buffer IS held in memory before the single upload
+    call, since Supabase Storage's client doesn't support true
+    streaming upload; fine at this app's file-size scale), enforcing
+    the max size limit as it goes. Returns the Supabase Storage object
+    path the file was uploaded to.
     """
-    storage_dir = Path(settings.storage_dir)
-    storage_dir.mkdir(parents=True, exist_ok=True)
-
-    destination = storage_dir / f"{document_id}{suffix}"
     max_bytes = settings.max_upload_size_mb * 1024 * 1024
 
+    buffer = io.BytesIO()
     size = 0
-    exceeded = False
+    while chunk := file.file.read(1024 * 1024):
+        size += len(chunk)
+        if size > max_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File exceeds max size of {settings.max_upload_size_mb}MB",
+            )
+        buffer.write(chunk)
 
-    with destination.open("wb") as out_file:
-        while chunk := file.file.read(1024 * 1024):
-            size += len(chunk)
-            if size > max_bytes:
-                # Stop writing and fall out of the `with` block instead
-                # of unlinking here. Deleting `destination` WHILE
-                # `out_file` (the same path) is still open fails on
-                # Windows with WinError 32 ("used by another process") —
-                # Windows, unlike POSIX, won't let a process delete a
-                # file it currently has open itself. That crash used to
-                # mask the real, correct "file too large" error below.
-                exceeded = True
-                break
-            out_file.write(chunk)
+    destination_path = f"{document_id}{suffix}"
+    storage_service.upload_file(destination_path, buffer.getvalue())
 
-    if exceeded:
-        # Safe to delete now — the `with` block above has already
-        # closed the file handle before we get here.
-        destination.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=400,
-            detail=f"File exceeds max size of {settings.max_upload_size_mb}MB",
-        )
-
-    return str(destination)
+    return destination_path

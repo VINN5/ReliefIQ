@@ -9,18 +9,32 @@ _process_spreadsheet vs _process_prose_document. Both converge back to
 the same DocumentChunk + embedding + READY flow, so retrieval doesn't
 need to know which path a document took.
 
+File storage: documents live in Supabase Storage (see
+storage_service.py), not local disk. For prose documents, the file is
+downloaded to a TEMPORARY local file before extraction — the
+extraction_service library needs a real filesystem path — and that
+temp file is always deleted afterward, success or failure. Spreadsheets
+are parsed directly from downloaded bytes, no temp file needed.
+
 Runs as a FastAPI BackgroundTask, so it must open its own DB session —
 the request's session is already closed by the time this runs.
 """
 
 import logging
+import os
 import uuid
 
 from app.database import SessionLocal
 from app.models.chunk import DocumentChunk
 from app.models.document import Document, DocumentStatus
 from app.models.spreadsheet_table import SpreadsheetTable
-from app.services import chunking_service, embedding_service, extraction_service, spreadsheet_service
+from app.services import (
+    chunking_service,
+    embedding_service,
+    extraction_service,
+    spreadsheet_service,
+    storage_service,
+)
 from app.services.content_safety import strip_prompt_injection
 
 logger = logging.getLogger(__name__)
@@ -43,9 +57,8 @@ def process_document(document_id: uuid.UUID) -> None:
                 chunk_rows = _process_prose_document(db, document)
 
             if chunk_rows is None:
-                # _process_prose_document signals REQUIRES_OCR by
-                # returning None — status is already set, nothing more
-                # to do here.
+                # Signals REQUIRES_OCR / empty-content — status is
+                # already set, nothing more to do here.
                 return
 
             document.status = DocumentStatus.EMBEDDING.value
@@ -69,11 +82,21 @@ def process_document(document_id: uuid.UUID) -> None:
 
 
 def _process_prose_document(db, document: Document) -> list[DocumentChunk] | None:
-    """Original PDF/DOCX path — extraction -> chunking. Unchanged behavior."""
+    """
+    PDF/DOCX path. document.file_path is a Supabase Storage object key
+    (not a local path) — downloaded to a temp file so
+    extraction_service can work with an unmodified local-path-based
+    API, then the temp file is always removed.
+    """
     document.status = DocumentStatus.EXTRACTING.value
     db.commit()
 
-    pages = extraction_service.extract(document.file_path, document.doc_type)
+    suffix = f".{document.doc_type}"
+    temp_path = storage_service.download_to_temp_file(document.file_path, suffix)
+    try:
+        pages = extraction_service.extract(temp_path, document.doc_type)
+    finally:
+        os.unlink(temp_path)
 
     if extraction_service.is_extraction_empty(pages):
         document.status = DocumentStatus.REQUIRES_OCR.value
@@ -108,23 +131,18 @@ def _process_prose_document(db, document: Document) -> list[DocumentChunk] | Non
 
 def _process_spreadsheet(db, document: Document) -> list[DocumentChunk]:
     """
-    Spreadsheet path — parse into structured tables (stored in full in
-    SpreadsheetTable), then create ONE retrieval chunk per sheet, using
-    a capped markdown rendering as its content. See
-    spreadsheet_service.py for why the full data and the chunk content
-    are kept separate.
+    Spreadsheet path. Downloaded directly as bytes from Supabase
+    Storage — no temp file needed, since spreadsheet_service already
+    works from raw bytes.
     """
     document.status = DocumentStatus.EXTRACTING.value
     db.commit()
 
-    with open(document.file_path, "rb") as f:
-        file_bytes = f.read()
+    file_bytes = storage_service.download_file(document.file_path)
 
     tables = spreadsheet_service.parse_spreadsheet(file_bytes, document.doc_type, document.title)
 
     if not tables:
-        # An empty/unreadable spreadsheet is the tabular equivalent of
-        # a PDF needing OCR — nothing usable was extracted.
         document.status = DocumentStatus.REQUIRES_OCR.value
         db.commit()
         return None
