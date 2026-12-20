@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     storage_dir: str = "./storage/documents"
     max_upload_size_mb: int = 25
 
+    # --- Supabase ---
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    supabase_storage_bucket: str = "documents"
+
     # --- Generation: primary provider + fallback chain ---
     # generation_provider is tried first; fallback_providers are tried in
     # order if it fails (or is in cooldown after a recent failure).

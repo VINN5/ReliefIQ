@@ -1,16 +1,15 @@
 export const tokens = {
-  ink: "#1E2A2E",
-  inkSoft: "#3A4A4C",
-  paper: "#F0F2EC",
+  ink: "#002941",
+  inkSoft: "#1A3F56",
+  paper: "#F4F8FA",
   surface: "#FFFFFF",
-  moss: "#3F6659",
-  mossDeep: "#2C4A40",
-  amber: "#C08A2E",
-  amberSoft: "#F3E3C4",
-  border: "#D9DCD3",
-  muted: "#5C665F",
+  moss: "#002941",
+  mossDeep: "#002941",
+  amber: "#FD6E6E",
+  amberSoft: "#B6DFED",
+  border: "#D5E2E8",
+  muted: "#3E5C70",
 };
-
 export const fonts = {
   display: "'Space Grotesk', sans-serif",
   body: "'IBM Plex Sans', sans-serif",
